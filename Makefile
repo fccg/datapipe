@@ -2,31 +2,37 @@ CXX := clang++
 CXXFLAGS := -std=c++23 -Wall -Wextra -Wpedantic -Iinclude
 OPTFLAGS := -O3 -DNDEBUG
 
+TESTS := spsc_ring_buffer_test core_types_test
+
 .PHONY: all test test-asan test-tsan bench clean
 
 all: test
 
 test:
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -O2 tests/spsc_ring_buffer_test.cpp -o build/spsc_test
-	./build/spsc_test
+	@for t in $(TESTS); do \
+		$(CXX) $(CXXFLAGS) -O2 tests/$$t.cpp -o build/$$t && ./build/$$t || exit 1; \
+	done
 
 test-asan:
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/spsc_ring_buffer_test.cpp -o build/spsc_test_asan
-	./build/spsc_test_asan
+	@for t in $(TESTS); do \
+		$(CXX) $(CXXFLAGS) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+			tests/$$t.cpp -o build/$${t}_asan && ./build/$${t}_asan || exit 1; \
+	done
 
 test-tsan:
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
-		tests/spsc_ring_buffer_test.cpp -o build/spsc_test_tsan
-	./build/spsc_test_tsan
+	@for t in $(TESTS); do \
+		$(CXX) $(CXXFLAGS) -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
+			tests/$$t.cpp -o build/$${t}_tsan && ./build/$${t}_tsan || exit 1; \
+	done
 
 bench:
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OPTFLAGS) benchmarks/spsc_bench.cpp -o build/spsc_bench
 	./build/spsc_bench
+
 
 clean:
 	rm -rf build
