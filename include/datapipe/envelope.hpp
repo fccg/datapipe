@@ -17,9 +17,9 @@ using ByteBuffer = std::vector<std::byte>;
 using HeaderList = std::vector<std::pair<std::string, std::string>>;
 
 template <typename T> struct Envelope {
-  std::string key;
+  std::string key{};
   std::int64_t timestamp_us = 0;
-  HeaderList headers;
+  HeaderList headers{};
   T payload{};
 };
 
