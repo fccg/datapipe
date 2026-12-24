@@ -2,7 +2,7 @@ CXX := clang++
 CXXFLAGS := -std=c++23 -Wall -Wextra -Wpedantic -Iinclude
 OPTFLAGS := -O3 -DNDEBUG
 
-TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test
+TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test merge_receiver_test
 
 .PHONY: all test test-asan test-tsan bench clean
 
