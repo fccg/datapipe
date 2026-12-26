@@ -2,9 +2,9 @@ CXX := clang++
 CXXFLAGS := -std=c++23 -Wall -Wextra -Wpedantic -Iinclude
 OPTFLAGS := -O3 -DNDEBUG
 
-TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test merge_receiver_test dispatch_sender_test
+TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test merge_receiver_test dispatch_sender_test topology_integration_test
 
-.PHONY: all test test-asan test-tsan bench clean
+.PHONY: all test test-asan test-tsan example bench bench-topology clean
 
 all: test
 
@@ -32,6 +32,16 @@ bench:
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(OPTFLAGS) benchmarks/spsc_bench.cpp -o build/spsc_bench
 	./build/spsc_bench
+
+example:
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -O2 examples/multi_camera_inference.cpp -o build/multi_camera_inference
+	./build/multi_camera_inference
+
+bench-topology:
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $(OPTFLAGS) benchmarks/topology_bench.cpp -o build/topology_bench
+	./build/topology_bench
 
 
 clean:
