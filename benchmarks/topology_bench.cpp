@@ -10,18 +10,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
 #include <ios>
 #include <iostream>
-#include <iterator>
 #include <memory>
-#include <ratio>
 #include <string>
 #include <thread>
 #include <vector>
+#include <numeric>
 
 
 
@@ -43,13 +41,15 @@ struct BenchResult{
     double total_mops = 0.0;
     double per_producer_mops = 0.0;
     double p99_us = 0.0;
+    double avg_batch_size = 0.0;
 };
 
+using Clock = std::chrono::steady_clock;
 
-constexpr std::size_t kTotalMessages = 600000;
+constexpr std::size_t kTotalMessages = 6000000;
 constexpr std::size_t kEdgeCapacity = 4096;
 constexpr std::size_t kBatchSize = 32;
-constexpr std::uint64_t kSampleMask = 63;
+constexpr std::uint64_t kSampleInterval = 67;
 
 [[nodiscard]] std::int64_t NowNs() noexcept{
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -78,9 +78,11 @@ datapipe::ReceiverConfig MakeReceiverCfg(const std::string& ch){
 
 BenchResult BenchRawSpsc(){
     datapipe::SpscRingBuffer<BenchFrame> ring(kEdgeCapacity);
-    std::vector<double> latencies;
-    latencies.reserve(kTotalMessages/64+16);
 
+    std::vector<double> latencies;
+    latencies.reserve(kTotalMessages/kSampleInterval+16);
+
+    Clock::time_point t1{};
     const auto t0 = std::chrono::steady_clock::now();
 
     std::thread consumer([&]{
@@ -94,11 +96,12 @@ BenchResult BenchRawSpsc(){
                 ++received;
             }
         }
+        t1 = Clock::now();
     });
 
     std::thread producer([&]{
         for(std::uint64_t seq = 1;seq <= kTotalMessages;++seq){
-            BenchFrame f{.seq = seq,.sent_ns=((seq&kSampleMask) == 0)?NowNs():0};
+            BenchFrame f{.seq = seq,.sent_ns=((seq%kSampleInterval) == 0)?NowNs():0};
             while (!ring.TryPush(f)) {}
         }
     });
@@ -106,7 +109,6 @@ BenchResult BenchRawSpsc(){
     producer.join();
     consumer.join();
 
-    const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::chrono::duration<double>(t1-t0).count();
     const double mops = static_cast<double>(kTotalMessages)/sec/1e6;
 
@@ -118,6 +120,7 @@ BenchResult BenchRawSpsc(){
         .total_mops = mops,
         .per_producer_mops = mops,
         .p99_us = ComputeP99Us(latencies),
+        .avg_batch_size = 1.0,
     };
 }
 
@@ -149,15 +152,19 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
 
     std::atomic<std::size_t> total_received{0};
     std::vector<std::vector<double>> per_consumer_lat(num_consumers);
+    std::vector<std::size_t> batch_counts(num_consumers,0);
 
+    Clock::time_point t1{};
     const auto t0 = std::chrono::steady_clock::now();
 
     std::vector<std::thread> consumer_threads;
     for(std::size_t c= 0;c < num_consumers;++c){
-        per_consumer_lat[c].reserve(expected_total/64 +16);
+        per_consumer_lat[c].reserve(expected_total/kSampleInterval + 16);
         consumer_threads.emplace_back([&,c]{
             std::vector<datapipe::Delivery<BenchFrame>> batch;
             batch.reserve(kBatchSize);
+
+            std::size_t local_batches = 0;
             while (true) {
                 batch.clear();
                 const std::size_t n = receivers[c]->PollBatch(kBatchSize,std::chrono::milliseconds(5),batch);
@@ -167,6 +174,9 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
                     }
                     continue;
                 }
+
+                ++local_batches;
+
                 const std::int64_t now = NowNs();
                 for(std::size_t i = 0; i< n;++i){
                     const std::int64_t sent_ns = batch[i].message().payload.sent_ns;
@@ -175,8 +185,14 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
                     }
                     batch[i].Ack();
                 }
-                total_received.fetch_add(n,std::memory_order_release);
+                const auto previous = total_received.fetch_add(n,std::memory_order_release);
+                
+                if(previous + n == expected_total){
+                    t1 = Clock::now();
+                    break;
+                }
             }
+            batch_counts[c] = local_batches;
         });
     }
 
@@ -187,7 +203,7 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
                 datapipe::Envelope<BenchFrame> env{
                     .payload = {
                         .seq = seq,
-                        .sent_ns = ((seq& kSampleMask) ==0) ? NowNs():0,
+                        .sent_ns = ((seq % kSampleInterval) ==0) ? NowNs():0,
                     },
                 };
                 static_cast<void>(senders[p]->Send(std::move(env)));
@@ -197,7 +213,6 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
 
     for(auto& t :producer_threads) t.join();
     for(auto& t:consumer_threads) t.join();
-    const auto t1 = std::chrono::steady_clock::now();
 
     for(auto& r:receivers) r->Close();
     for(auto& s : senders) s->Close();
@@ -210,6 +225,9 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
     const double sec = std::chrono::duration<double>(t1-t0).count();
     const double mops = static_cast<double>(expected_total)/sec/1e6;
 
+    const auto total_batchs = std::accumulate(batch_counts.begin(), batch_counts.end(), std::size_t{0});
+
+    const double avg_batch_size = total_batchs > 0?static_cast<double>(expected_total)/total_batchs:0.0;
 
     return BenchResult{
         .name = name,
@@ -219,6 +237,7 @@ BenchResult BenchTopology(const std::string& name,std::size_t num_producers,std:
         .total_mops = mops,
         .per_producer_mops = mops/static_cast<double>(num_producers),
         .p99_us = ComputeP99Us(all_lat),
+        .avg_batch_size = avg_batch_size,
     };
 }
 
@@ -229,15 +248,15 @@ void PrintTable(const std::vector<BenchResult>& results){
 
     std::cout << std::left << std::setw(20) << "Topology" << std::right
             << std::setw(14) << "Total(M/s)" << std::setw(16)
-            << "PerProd(M/s)" << std::setw(14) << "P99(us)" << std::setw(14)
-            << "TotalSlots" << "\n";
-    std::cout << std::string(78,'-') << "\n";
+            << "PerProd(M/s)" << std::setw(14) << "P99(us)" << std::setw(12) << "AvgBatch" 
+            << std::setw(14) << "TotalSlots" << "\n";
+    std::cout << std::string(90,'-') << "\n";
     std::cout << std::fixed << std::setprecision(2);
 
     for(const auto& r:results){
         std::cout << std::left << std::setw(20) << r.name << std::right
               << std::setw(14) << r.total_mops << std::setw(16)
-              << r.per_producer_mops << std::setw(14) << r.p99_us
+              << r.per_producer_mops << std::setw(14) << r.p99_us << std::setw(12) << r.avg_batch_size
               << std::setw(14) << r.total_slots << "\n";
     }
 }
