@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include <iostream>
+#include <cstdint>
 
 namespace {
     struct CameraFrame
