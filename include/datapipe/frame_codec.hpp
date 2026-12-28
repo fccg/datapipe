@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <mdspan>
 #include <memory>
 #include <span>
 #include <string>
@@ -186,13 +185,13 @@ DecodeFrame(std::span<const std::byte> buf, RawEnvelope &out,
     return FrameDecodeStatus::kCorrupt;
   }
 
-  std::uint32_t header_cout = 0;
-  if (!detail::ReadU32LE(body, bpos, header_cout)) {
+  std::uint32_t header_count = 0;
+  if (!detail::ReadU32LE(body, bpos, header_count)) {
     return FrameDecodeStatus::kCorrupt;
   }
 
-  parsed.headers.reserve(header_cout);
-  for (std::uint32_t i = 0; i < header_cout; ++i) {
+  parsed.headers.reserve(header_count);
+  for (std::uint32_t i = 0; i < header_count; ++i) {
     std::string k;
     std::string v;
     if (!detail::ReadString(body, bpos, k) ||

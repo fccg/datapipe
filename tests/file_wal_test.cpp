@@ -26,7 +26,7 @@ struct WalEvent {
 
 std::filesystem::path MakeCleanTempDir(const std::string &name) {
   const auto dir =
-      std::filesystem::temp_directory_path() / ("datapipe_wal_test_" + name);
+      std::filesystem::absolute("build") / ("datapipe_wal_test_" + name);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   return dir;
