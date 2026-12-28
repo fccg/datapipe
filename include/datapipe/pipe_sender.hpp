@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "datapipe/file_wal_transport.hpp"
 #include "envelope.hpp"
 #include "error.hpp"
 #include "inmem_transport.hpp"
@@ -101,6 +102,12 @@ private:
             cfg_.common.overflow_policy);
         transport_->Open();
       }
+      return;
+    }
+
+    if (const auto *wal = std::get_if<FileWalConfig>(&cfg_.transport)) {
+      transport_ = std::make_unique<FileWalTransportSender>(*wal);
+      transport_->Open();
       return;
     }
     throw DataPipeException(ErrorCode::kInvalidConfig,

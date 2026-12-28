@@ -14,6 +14,7 @@ enum class ErrorCode : std::uint8_t {
   kCorruptedFrame,
   kTimeout,
   kInternalError,
+  kIoError,
 };
 
 class DataPipeException : public std::runtime_error {

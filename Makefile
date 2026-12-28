@@ -2,7 +2,7 @@ CXX := clang++
 CXXFLAGS := -std=c++23 -Wall -Wextra -Wpedantic -Iinclude
 OPTFLAGS := -O3 -DNDEBUG
 
-TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test merge_receiver_test dispatch_sender_test topology_integration_test
+TESTS := spsc_ring_buffer_test core_types_test inmem_pipe_test merge_receiver_test dispatch_sender_test topology_integration_test file_wal_test
 
 .PHONY: all test test-asan test-tsan example bench bench-topology clean
 

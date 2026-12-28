@@ -1,5 +1,7 @@
 #pragma once
 
+#include "file_wal_transport.hpp"
+
 #include "config.hpp"
 #include "delivery.hpp"
 #include "envelope.hpp"
@@ -153,6 +155,12 @@ private:
             inmem->channel_id, cfg_.common.queue_capacity);
         transport_->Open();
       }
+      return;
+    }
+
+    if (const auto *wal = std::get_if<FileWalConfig>(&cfg_.transport)) {
+      transport_ = std::make_unique<FileWalTransportReceiver>(*wal);
+      transport_->Open();
       return;
     }
     throw DataPipeException(ErrorCode::kInvalidConfig,
