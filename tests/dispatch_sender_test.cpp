@@ -79,17 +79,17 @@ void TestRoundRobinEventSplit() {
 
   std::unordered_set<int> seen;
   for (std::size_t i = 0; i < b0.size(); ++i) {
-    const int id = b0[i].message().payload.id;
+    const int id = b0[i].Message().payload.id;
     assert(id == static_cast<int>(i * 2 + 1));
-    assert(*b0[i].message().payload.weight == id * 10);
+    assert(*b0[i].Message().payload.weight == id * 10);
     assert(seen.insert(id).second);
     b0[i].Ack();
   }
 
   for (std::size_t i = 0; i < b1.size(); ++i) {
-    const int id = b1[i].message().payload.id;
+    const int id = b1[i].Message().payload.id;
     assert(id == static_cast<int>(i * 2 + 2));
-    assert(*b1[i].message().payload.weight == id * 10);
+    assert(*b1[i].Message().payload.weight == id * 10);
     assert(seen.insert(id).second);
     b1[i].Ack();
   }
@@ -129,7 +129,7 @@ void TestKeyHashAffinityAndStability() {
         receivers[w]->PollBatch(64, std::chrono::milliseconds(10), batch);
 
     for (std::size_t i = 0; i < n; ++i) {
-      const std::string &key = batch[i].message().key;
+      const std::string &key = batch[i].Message().key;
       const std::size_t expected_w = static_cast<std::size_t>(
           datapipe::topology::StableHash64(key) % kWorkers);
 
@@ -169,11 +169,11 @@ void TestBackpressurePassthroughAndClose() {
   std::vector<datapipe::Delivery<int>> b0;
   std::vector<datapipe::Delivery<int>> b1;
   assert(r0->PollBatch(4, std::chrono::milliseconds(0), b0) == 1);
-  assert(b0[0].message().payload == 1);
+  assert(b0[0].Message().payload == 1);
   b0[0].Ack();
   assert(r1->PollBatch(4, std::chrono::milliseconds(0), b1) == 2);
-  assert(b1[0].message().payload == 2);
-  assert(b1[1].message().payload == 4);
+  assert(b1[0].Message().payload == 2);
+  assert(b1[1].Message().payload == 4);
   b1[0].Ack();
   b1[1].Ack();
 
@@ -182,7 +182,7 @@ void TestBackpressurePassthroughAndClose() {
   try {
     static_cast<void>(dispatch.Send({.payload = 99}));
   } catch (const datapipe::DataPipeException &ex) {
-    caught_closed = (ex.code() == datapipe::ErrorCode::kClosed);
+    caught_closed = (ex.Code() == datapipe::ErrorCode::kClosed);
   }
   assert(caught_closed);
 }
@@ -221,7 +221,7 @@ void TestConcurrentSpmc() {
       }
 
       for (std::size_t i = 0; i < n; ++i) {
-        total_sum.fetch_add(batch[i].message().payload,
+        total_sum.fetch_add(batch[i].Message().payload,
                             std::memory_order_relaxed);
         batch[i].Ack();
         total_count.fetch_add(1, std::memory_order_release);

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "datapipe/config.hpp"
+#include "datapipe/detail/deadline.hpp"
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
 #include "datapipe/frame_codec.hpp"
 #include "datapipe/transport.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -15,14 +17,11 @@
 #include <deque>
 #include <filesystem>
 #include <iomanip>
-#include <iostream>
-#include <iterator>
-#include <mdspan>
+#include <memory>
 #include <mutex>
-#include <ratio>
 #include <sstream>
-#include <stdatomic.h>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -38,6 +37,39 @@ namespace datapipe {
 
 namespace wal_detail {
 
+inline constexpr std::string_view kSegmentPrefix = "seg-";
+inline constexpr std::string_view kSegmentSuffix = ".wal";
+inline constexpr int kSegmentIdWidth = 6;
+inline constexpr std::uint64_t kFirstSegmentId = 1;
+inline constexpr std::string_view kCheckpointFilename = "checkpoint.meta";
+inline constexpr std::string_view kCheckpointTmpFilename =
+    "checkpoint.meta.tmp";
+inline constexpr std::size_t kCheckpointReadBufBytes = 128;
+inline constexpr std::chrono::milliseconds kPollIdleSleep{2};
+
+struct FileCloser {
+  void operator()(std::FILE *fp) const noexcept {
+    if (fp) {
+      std::fclose(fp);
+    }
+  }
+};
+
+using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
+
+inline UniqueFile OpenFile(const std::filesystem::path &path,
+                           const char *mode) noexcept {
+  return UniqueFile(std::fopen(path.string().c_str(), mode));
+}
+
+inline bool SeekFile(std::FILE *fp, std::uint64_t offset) noexcept {
+#ifdef _WIN32
+  return _fseeki64(fp, static_cast<std::int64_t>(offset), SEEK_SET) == 0;
+#else
+  return ::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) == 0;
+#endif
+}
+
 inline void SyncFile(std::FILE *fp) noexcept {
   if (!fp)
     return;
@@ -52,21 +84,27 @@ inline void SyncFile(std::FILE *fp) noexcept {
 inline std::filesystem::path SegmentPath(const std::filesystem::path &dir,
                                          std::uint64_t seg_id) {
   std::ostringstream oss;
-  oss << "seg-" << std::setw(6) << std::setfill('0') << seg_id << ".wal";
+  oss << kSegmentPrefix << std::setw(kSegmentIdWidth) << std::setfill('0')
+      << seg_id << kSegmentSuffix;
   return dir / oss.str();
 }
 
 inline std::filesystem::path CheckpointPath(const std::filesystem::path &dir) {
-  return dir / "checkpoint.meta";
+  return dir / kCheckpointFilename;
 }
 
 inline bool ParseSegmentId(const std::string &filename,
                            std::uint64_t &seg_id) noexcept {
-  if (filename.size() < 9 || !filename.starts_with("seg-") ||
-      !filename.ends_with(".wal")) {
+  constexpr std::size_t kMinNameLen =
+      kSegmentPrefix.size() + kSegmentSuffix.size() + 1;
+  if (filename.size() < kMinNameLen || !filename.starts_with(kSegmentPrefix) ||
+      !filename.ends_with(kSegmentSuffix)) {
     return false;
   }
-  const std::string num_str = filename.substr(4, filename.size() - 8);
+
+  const std::string num_str = filename.substr(
+      kSegmentPrefix.size(),
+      filename.size() - kSegmentPrefix.size() - kSegmentSuffix.size());
   if (num_str.empty())
     return false;
   std::uint64_t val = 0;
@@ -75,8 +113,11 @@ inline bool ParseSegmentId(const std::string &filename,
       return false;
     val = val * 10 + static_cast<std::uint64_t>(ch - '0');
   }
+  if (val < kFirstSegmentId) {
+    return false;
+  }
   seg_id = val;
-  return val;
+  return true;
 }
 
 inline std::vector<std::uint64_t>
@@ -96,72 +137,74 @@ ListSegments(const std::filesystem::path &dir) {
   return ids;
 }
 
+inline bool ReadNextFrame(std::FILE *fp, ByteBuffer &head_buf,
+                          ByteBuffer &frame_buf, RawEnvelope &out,
+                          std::size_t &consumed) {
+  head_buf.resize(kFrameHeaderSize);
+  if (std::fread(head_buf.data(), sizeof(std::byte), kFrameHeaderSize, fp) !=
+      kFrameHeaderSize) {
+    return false;
+  }
+
+  std::size_t pos = 0;
+  std::uint32_t magic = 0;
+  std::uint32_t body_len = 0;
+  detail::ReadU32LE(head_buf, pos, magic);
+  detail::ReadU32LE(head_buf, pos, body_len);
+  if (magic != kFrameMagic || body_len > kMaxFrameBodyBytes) {
+    return false;
+  }
+  frame_buf.resize(kFrameHeaderSize + body_len);
+  std::memcpy(frame_buf.data(), head_buf.data(), kFrameHeaderSize);
+  if (body_len > 0 && std::fread(frame_buf.data() + kFrameHeaderSize,
+                                 sizeof(std::byte), body_len, fp) != body_len) {
+    return false;
+  }
+  return DecodeFrame(frame_buf, out, consumed) == FrameDecodeStatus::kOk;
+}
+
 inline std::uint64_t ScanValidPrefixBytes(const std::filesystem::path &path) {
-  std::FILE *fp = std::fopen(path.string().c_str(), "rb");
+  auto fp = OpenFile(path, "rb");
   if (!fp)
     return 0;
 
   std::uint64_t valid_offset = 0;
-  ByteBuffer header(kFrameHeaderSize);
+  ByteBuffer header_buf;
   ByteBuffer frame_buf;
-  while (true) {
-    if (std::fread(header.data(), 1, kFrameHeaderSize, fp) !=
-        kFrameHeaderSize) {
-      break;
-    }
-    std::size_t pos = 0;
-    std::uint32_t magic = 0;
-    std::uint32_t body_len = 0;
-    detail::ReadU32LE(header, pos, magic);
-    detail::ReadU32LE(header, pos, body_len);
-    if (magic != kFrameMagic || body_len > kMaxFrameBodyBytes) {
-      break;
-    }
-
-    frame_buf.resize(kFrameHeaderSize + body_len);
-    std::memcpy(frame_buf.data(), header.data(), kFrameHeaderSize);
-    if (body_len > 0 && std::fread(frame_buf.data() + kFrameHeaderSize, 1,
-                                   body_len, fp) != body_len) {
-      break;
-    }
-
-    RawEnvelope dummy;
-    std::size_t consumed = 0;
-    if (DecodeFrame(frame_buf, dummy, consumed) != FrameDecodeStatus::kOk) {
-      break;
-    }
+  RawEnvelope dummy;
+  std::size_t consumed = 0;
+  while (ReadNextFrame(fp.get(), header_buf, frame_buf, dummy, consumed)) {
     valid_offset += consumed;
   }
-
-  std::fclose(fp);
   return valid_offset;
 }
 
 inline void WriteCheckpointAtomic(const std::filesystem::path &dir,
                                   std::uint64_t seg_id, std::uint64_t offset) {
-  const auto tmp_path = dir / "checkpoint.meta.tmp";
+  const auto tmp_path = dir / kCheckpointTmpFilename;
   const auto dst_path = CheckpointPath(dir);
 
-  std::FILE *fp = std::fopen(tmp_path.string().c_str(), "wb");
-  if (!fp) {
-    throw DataPipeException(ErrorCode::kIoError,
-                            "Failed to open checkpoint tmp file");
-  }
+  {
+    auto fp = OpenFile(tmp_path, "wb");
+    if (!fp) {
+      throw DataPipeException(ErrorCode::kTransportIoError,
+                              "Failed to open checkpoint tmp file");
+    }
 
-  const std::string content =
-      std::to_string(seg_id) + " " + std::to_string(offset) + "\n";
-  if (std::fwrite(content.data(), 1, content.size(), fp) != content.size()) {
-    std::fclose(fp);
-    throw DataPipeException(ErrorCode::kIoError,
-                            "Failed to write checkpoint tmp file");
+    const std::string content =
+        std::to_string(seg_id) + " " + std::to_string(offset) + "\n";
+    if (std::fwrite(content.data(), sizeof(char), content.size(), fp.get()) !=
+        content.size()) {
+      throw DataPipeException(ErrorCode::kTransportIoError,
+                              "Failed to write checkpoint tmp file");
+    }
+    SyncFile(fp.get());
   }
-  SyncFile(fp);
-  std::fclose(fp);
 
   std::error_code ec;
   std::filesystem::rename(tmp_path, dst_path, ec);
   if (ec) {
-    throw DataPipeException(ErrorCode::kIoError,
+    throw DataPipeException(ErrorCode::kTransportIoError,
                             "Failed to atomically rename checkpoint: " +
                                 ec.message());
   }
@@ -169,21 +212,20 @@ inline void WriteCheckpointAtomic(const std::filesystem::path &dir,
 
 inline bool ReadCheckpoint(const std::filesystem::path &dir,
                            std::uint64_t &seg_id, std::uint64_t &offset) {
-  const auto path = CheckpointPath(dir);
-  std::FILE *fp = std::fopen(path.string().c_str(), "rb");
+  auto fp = OpenFile(CheckpointPath(dir), "rb");
   if (!fp)
     return false;
 
-  char buf[128]{};
-  const std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
-  std::fclose(fp);
+  std::array<char, kCheckpointReadBufBytes> buf{};
+  const std::size_t n =
+      std::fread(buf.data(), sizeof(char), buf.size() - 1, fp.get());
   if (n == 0)
     return false;
 
-  std::istringstream iss(std::string(buf, n));
+  std::istringstream iss(std::string(buf.data(), n));
   std::uint64_t s = 0;
   std::uint64_t o = 0;
-  if (!(iss >> s >> o) || s == 0)
+  if (!(iss >> s >> o) || s < kFirstSegmentId)
     return false;
   seg_id = s;
   offset = o;
@@ -208,7 +250,7 @@ public:
     std::filesystem::create_directories(dir_);
 
     const auto segs = wal_detail::ListSegments(dir_);
-    current_seg_id_ = segs.empty() ? 1 : segs.back();
+    current_seg_id_ = segs.empty() ? wal_detail::kFirstSegmentId : segs.back();
     const auto seg_path = wal_detail::SegmentPath(dir_, current_seg_id_);
 
     if (std::filesystem::exists(seg_path)) {
@@ -243,58 +285,53 @@ public:
 
     if (current_size_ > 0 &&
         current_size_ + frame.size() > cfg_.max_segment_bytes) {
-      if (cfg_.fsync_on_flush) {
-        wal_detail::SyncFile(fp_);
-      } else {
-        std::fflush(fp_);
-      }
-      std::fclose(fp_);
-      fp_ = nullptr;
+      FlushCurrentFileLocked();
+      fp_.reset();
       ++current_seg_id_;
       current_size_ = 0;
       OpenCurrentSegment();
     }
 
-    if (std::fwrite(frame.data(), 1, frame.size(), fp_) != frame.size()) {
-      throw DataPipeException(ErrorCode::kIoError, "Failed to write WAL frame");
+    if (std::fwrite(frame.data(), sizeof(std::byte), frame.size(), fp_.get()) !=
+        frame.size()) {
+      throw DataPipeException(ErrorCode::kTransportIoError,
+                              "Failed to write WAL frame");
     }
-    std::fflush(fp_);
+    std::fflush(fp_.get());
     current_size_ += frame.size();
     return SendResult::kOk;
   }
 
   void Flush(std::chrono::milliseconds /*timeout*/) override {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!fp_)
-      return;
-    if (cfg_.fsync_on_flush) {
-      wal_detail::SyncFile(fp_);
-    } else {
-      std::fflush(fp_);
-    }
+    FlushCurrentFileLocked();
   }
 
   void Close() noexcept override {
     if (closed_.exchange(true, std::memory_order_acq_rel))
       return;
     std::lock_guard<std::mutex> lock(mu_);
-    if (fp_) {
-      if (cfg_.fsync_on_flush) {
-        wal_detail::SyncFile(fp_);
-      } else {
-        std::fflush(fp_);
-      }
-      std::fclose(fp_);
-      fp_ = nullptr;
-    }
+    FlushCurrentFileLocked();
+    fp_.reset();
   }
 
 private:
+  void FlushCurrentFileLocked() noexcept {
+    if (!fp_) {
+      return;
+    }
+    if (cfg_.fsync_on_flush) {
+      wal_detail::SyncFile(fp_.get());
+    } else {
+      std::fflush(fp_.get());
+    }
+  }
+
   void OpenCurrentSegment() {
     const auto path = wal_detail::SegmentPath(dir_, current_seg_id_);
-    fp_ = std::fopen(path.string().c_str(), "ab");
+    fp_ = wal_detail::OpenFile(path, "ab");
     if (!fp_) {
-      throw DataPipeException(ErrorCode::kIoError,
+      throw DataPipeException(ErrorCode::kTransportIoError,
                               "Failed to open WAL segment: " + path.string());
     }
   }
@@ -302,7 +339,7 @@ private:
   FileWalConfig cfg_;
   std::filesystem::path dir_;
   std::mutex mu_;
-  std::FILE *fp_ = nullptr;
+  wal_detail::UniqueFile fp_;
   std::uint64_t current_seg_id_ = 1;
   std::uint64_t current_size_ = 0;
   std::atomic_bool closed_{false};
@@ -323,14 +360,14 @@ public:
     dir_ = cfg_.data_dir;
     std::filesystem::create_directories(dir_);
 
-    std::uint64_t ckpt_seg = 1;
+    std::uint64_t ckpt_seg = wal_detail::kFirstSegmentId;
     std::uint64_t ckpt_off = 0;
     if (wal_detail::ReadCheckpoint(dir_, ckpt_seg, ckpt_off)) {
       read_seg_id_ = ckpt_seg;
       read_offset_ = ckpt_off;
     } else {
       const auto segs = wal_detail::ListSegments(dir_);
-      read_seg_id_ = segs.empty() ? 1 : segs.front();
+      read_seg_id_ = segs.empty() ? wal_detail::kFirstSegmentId : segs.front();
       read_offset_ = 0;
     }
     committed_seg_id_ = read_seg_id_;
@@ -343,20 +380,17 @@ public:
     if (closed_.load(std::memory_order_acquire) || max_count == 0)
       return 0;
 
-    const bool infinite = (timeout == std::chrono::milliseconds::max());
-    const auto deadline = infinite
-                              ? std::chrono::steady_clock::time_point::max()
-                              : std::chrono::steady_clock::now() + timeout;
+    const auto deadline = detail::Deadline::FromTimeout(timeout);
 
     while (!closed_.load(std::memory_order_acquire)) {
       const std::size_t n = PollOnce(max_count, out);
       if (n > 0 || timeout.count() <= 0) {
         return n;
       }
-      if (!infinite && std::chrono::steady_clock::now() >= deadline) {
+      if (deadline.IsExpired()) {
         return 0;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::this_thread::sleep_for(wal_detail::kPollIdleSleep);
     }
     return 0;
   }
@@ -382,8 +416,8 @@ public:
           entry.settled = true;
           AdvanceCheckpointLocked();
         }
+        break;
       }
-      break;
     }
   }
 
@@ -410,7 +444,7 @@ private:
       ++count;
     }
 
-    ByteBuffer header(kFrameHeaderSize);
+    ByteBuffer header_buf;
     ByteBuffer frame_buf;
     while (count < max_count) {
       const auto path = wal_detail::SegmentPath(dir_, read_seg_id_);
@@ -418,68 +452,40 @@ private:
         break;
       }
 
-      std::FILE *fp = std::fopen(path.string().c_str(), "rb");
-      if (!fp) {
-        break;
-      }
-      if (std::fseek(fp, static_cast<long>(read_offset_), SEEK_SET) != 0) {
-        std::fclose(fp);
-        break;
-      }
-
-      bool rolled = false;
-      while (count < max_count) {
-        if (std::fread(header.data(), 1, kFrameHeaderSize, fp) !=
-            kFrameHeaderSize) {
-          break;
-        }
-
-        std::size_t pos = 0;
-        std::uint32_t magic = 0;
-        std::uint32_t body_len = 0;
-        detail::ReadU32LE(header, pos, magic);
-        detail::ReadU32LE(header, pos, body_len);
-        if (magic != kFrameMagic || body_len > kMaxFrameBodyBytes) {
-          break;
-        }
-
-        frame_buf.resize(kFrameHeaderSize + body_len);
-        std::memcpy(frame_buf.data(), header.data(), kFrameHeaderSize);
-        if (body_len > 0 && std::fread(frame_buf.data() + kFrameHeaderSize, 1,
-                                       body_len, fp) != body_len) {
+      {
+        auto fp = wal_detail::OpenFile(path, "rb");
+        if (!fp || !wal_detail::SeekFile(fp.get(), read_offset_)) {
           break;
         }
 
         RawEnvelope env;
         std::size_t consumed = 0;
-        if (DecodeFrame(frame_buf, env, consumed) != FrameDecodeStatus::kOk) {
-          break;
+        while (count < max_count &&
+               wal_detail::ReadNextFrame(fp.get(), header_buf, frame_buf, env,
+                                         consumed)) {
+
+          read_offset_ += consumed;
+          const std::uint64_t token = next_token_++;
+          env.ack_token = token;
+
+          inflight_.push_back(InflightEntry{
+              .token = token,
+              .end_seg_id = read_seg_id_,
+              .end_offset = read_offset_,
+              .env = env,
+              .settled = false,
+          });
+          out.push_back(std::move(env));
+          ++count;
         }
-
-        read_offset_ += consumed;
-        const std::uint64_t token = next_token_++;
-        env.ack_token = token;
-
-        inflight_.push_back(InflightEntry{
-            .token = token,
-            .end_seg_id = read_seg_id_,
-            .end_offset = read_offset_,
-            .env = env,
-            .settled = false,
-        });
-        out.push_back(std::move(env));
-        ++count;
       }
-      std::fclose(fp);
 
       if (count < max_count && std::filesystem::exists(wal_detail::SegmentPath(
                                    dir_, read_seg_id_ + 1))) {
 
         ++read_seg_id_;
         read_offset_ = 0;
-        rolled = true;
-      }
-      if (!rolled) {
+      } else {
         break;
       }
     }
@@ -503,9 +509,9 @@ private:
   FileWalConfig cfg_;
   std::filesystem::path dir_;
   std::mutex mu_;
-  std::uint64_t read_seg_id_ = 1;
+  std::uint64_t read_seg_id_ = wal_detail::kFirstSegmentId;
   std::uint64_t read_offset_ = 0;
-  std::uint64_t committed_seg_id_ = 1;
+  std::uint64_t committed_seg_id_ = wal_detail::kFirstSegmentId;
   std::uint64_t committed_offset_ = 0;
   std::uint64_t next_token_ = 1;
   std::deque<InflightEntry> inflight_;

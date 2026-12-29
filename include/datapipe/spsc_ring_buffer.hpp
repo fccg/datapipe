@@ -45,7 +45,7 @@ public:
       }
     }
 
-    std::construct_at(RawSlotptr(head & mask_), std::forward<Args>(args)...);
+    std::construct_at(RawSlotPtr(head & mask_), std::forward<Args>(args)...);
     head_.store(head + 1, std::memory_order_release);
     return true;
   }
@@ -97,12 +97,12 @@ private:
     return std::bit_ceil(n);
   }
 
-  T *RawSlotptr(std::size_t index) noexcept {
+  T *RawSlotPtr(std::size_t index) noexcept {
     return reinterpret_cast<T *>(slots_[index].storage);
   };
 
   T *SlotPtr(std::size_t index) noexcept {
-    return std::launder(RawSlotptr(index));
+    return std::launder(RawSlotPtr(index));
   }
 
   const std::size_t capacity_;

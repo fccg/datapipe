@@ -24,12 +24,20 @@ enum class FrameDecodeStatus : std::uint8_t {
 
 namespace detail {
 
-constexpr std::array<std::uint32_t, 256> MakeCrc32Table() noexcept {
-  std::array<std::uint32_t, 256> table{};
-  for (std::uint32_t i = 0; i < 256; ++i) {
+inline constexpr std::uint32_t kCrc32PolyReversed = 0xEDB88320U;
+inline constexpr std::uint32_t kCrc32Init = 0xFFFFFFFFU;
+inline constexpr std::uint32_t kByteMask = 0xFFU;
+inline constexpr int kBitsPerByte = 8;
+inline constexpr std::size_t kCrc32TableSize = 256;
+inline constexpr std::size_t kBodyFixedOverheadBytes =
+    sizeof(std::uint64_t) + 3 * sizeof(std::uint32_t);
+
+constexpr std::array<std::uint32_t, kCrc32TableSize> MakeCrc32Table() noexcept {
+  std::array<std::uint32_t, kCrc32TableSize> table{};
+  for (std::uint32_t i = 0; i < kCrc32TableSize; ++i) {
     std::uint32_t c = i;
-    for (int bit = 0; bit < 8; ++bit) {
-      c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
+    for (int bit = 0; bit < kBitsPerByte; ++bit) {
+      c = (c & 1U) ? (kCrc32PolyReversed ^ (c >> 1)) : (c >> 1);
     }
     table[i] = c;
   }
@@ -40,14 +48,16 @@ constexpr std::array<std::uint32_t, 256> MakeCrc32Table() noexcept {
 inline constexpr auto kCrc32Table = MakeCrc32Table();
 
 inline void AppendU32LE(ByteBuffer &out, std::uint32_t v) {
-  for (int i = 0; i < 4; ++i) {
-    out.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+  for (std::size_t i = 0; i < sizeof(std::uint32_t); ++i) {
+    out.push_back(
+        static_cast<std::byte>((v >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
 inline void AppendU64LE(ByteBuffer &out, std::uint64_t v) {
-  for (int i = 0; i < 8; ++i) {
-    out.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
+  for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
+    out.push_back(
+        static_cast<std::byte>((v >> (i * kBitsPerByte)) & kByteMask));
   }
 }
 
@@ -60,29 +70,29 @@ inline void AppendBytes(ByteBuffer &out, const void *data, std::size_t len) {
 
 inline bool ReadU32LE(std::span<const std::byte> src, std::size_t &pos,
                       std::uint32_t &out) noexcept {
-  if (pos + 4 > src.size())
+  if (pos + sizeof(std::uint32_t) > src.size())
     return false;
 
   std::uint32_t v = 0;
-  for (int i = 0; i < 4; ++i) {
+  for (std::size_t i = 0; i < sizeof(std::uint32_t); ++i) {
     v |= static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(src[pos + i]))
-         << (i * 8);
+         << (i * kBitsPerByte);
   }
-  pos += 4;
+  pos += sizeof(std::uint32_t);
   out = v;
   return true;
 }
 
 inline bool ReadU64LE(std::span<const std::byte> src, std::size_t &pos,
                       std::uint64_t &out) noexcept {
-  if (pos + 8 > src.size())
+  if (pos + sizeof(std::uint64_t) > src.size())
     return false;
   std::uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) {
+  for (std::size_t i = 0; i < sizeof(std::uint64_t); ++i) {
     v |= static_cast<std::uint64_t>(std::to_integer<std::uint8_t>(src[pos + i]))
-         << (i * 8);
+         << (i * kBitsPerByte);
   }
-  pos += 8;
+  pos += sizeof(std::uint64_t);
   out = v;
   return true;
 }
@@ -105,20 +115,20 @@ inline bool ReadString(std::span<const std::byte> src, std::size_t &pos,
 
 [[nodiscard]] inline std::uint32_t
 Crc32(std::span<const std::byte> data) noexcept {
-  std::uint32_t crc = 0xFFFFFFFFU;
+  std::uint32_t crc = detail::kCrc32Init;
   for (const std::byte b : data) {
     const auto idx =
         static_cast<std::uint8_t>(crc ^ std::to_integer<std::uint8_t>(b)) &
-        0xFFU;
-    crc = detail::kCrc32Table[idx] ^ (crc >> 8);
+        detail::kByteMask;
+    crc = detail::kCrc32Table[idx] ^ (crc >> detail::kBitsPerByte);
   }
-  return crc ^ 0xFFFFFFFFU;
+  return crc ^ detail::kCrc32Init;
 }
 
 inline void EncodeFrame(const RawEnvelope &env, ByteBuffer &out) {
   ByteBuffer body;
   const std::size_t payload_size = env.payload ? env.payload->size() : 0;
-  body.reserve(24 + env.key.size() + payload_size);
+  body.reserve(detail::kBodyFixedOverheadBytes + env.key.size() + payload_size);
 
   detail::AppendU64LE(body, env.timestamp_us);
   detail::AppendU32LE(body, static_cast<std::uint32_t>(env.key.size()));

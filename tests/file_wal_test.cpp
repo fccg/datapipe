@@ -6,12 +6,14 @@
 #include "datapipe/frame_codec.hpp"
 #include "datapipe/pipe_receiver.hpp"
 #include "datapipe/pipe_sender.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <span>
 #include <string>
@@ -119,7 +121,7 @@ void TestSegmentRotationAndReplay() {
         receiver->PollBatch(4, std::chrono::milliseconds(20), batch);
     assert(n > 0);
     for (std::size_t i = 0; i < n; ++i) {
-      assert(batch[i].message().payload.id == expected);
+      assert(batch[i].Message().payload.id == expected);
       batch[i].Ack();
       ++expected;
     }
@@ -150,7 +152,7 @@ void TestCrashRecoveryAndAtomicCheckpoint() {
     std::vector<datapipe::Delivery<WalEvent>> batch;
     assert(r1->PollBatch(6, std::chrono::milliseconds(20), batch) == 6);
     for (std::size_t i = 0; i < 5; ++i) {
-      assert(batch[i].message().payload.id == i + 1);
+      assert(batch[i].Message().payload.id == i + 1);
       batch[i].Ack();
     }
   }
@@ -161,7 +163,7 @@ void TestCrashRecoveryAndAtomicCheckpoint() {
     std::vector<datapipe::Delivery<WalEvent>> batch;
     assert(r2->PollBatch(10, std::chrono::milliseconds(20), batch) == 5);
     for (std::size_t i = 0; i < 5; ++i) {
-      assert(batch[i].message().payload.id == i + 6);
+      assert(batch[i].Message().payload.id == i + 6);
       batch[i].Ack();
     }
 
@@ -209,10 +211,51 @@ void TestTornWriteTruncationRecovery() {
     std::vector<datapipe::Delivery<WalEvent>> batch;
     assert(receiver->PollBatch(10, std::chrono::milliseconds(20), batch) == 6);
     for (std::uint64_t i = 0; i < 6; ++i) {
-      assert(batch[i].message().payload.id == i + 1);
+      assert(batch[i].Message().payload.id == i + 1);
       batch[i].Ack();
     }
   }
+  std::filesystem::remove_all(dir);
+}
+
+void TestOutOfOrderNackAdvancesCheckpoint() {
+  const auto dir = MakeCleanTempDir("ooo_nack");
+  datapipe::FileWalConfig wal_cfg{.data_dir = dir.string(),
+                                  .max_segment_bytes = 4096};
+  {
+    auto sender =
+        datapipe::PipeSender<WalEvent, datapipe::TrivialCodec<WalEvent>>::
+            Create(datapipe::SenderConfig{.transport = wal_cfg});
+    assert(sender->Send(datapipe::Envelope<WalEvent>{.payload = {1, 10}}) ==
+           datapipe::SendResult::kOk);
+    assert(sender->Send(datapipe::Envelope<WalEvent>{.payload = {2, 20}}) ==
+           datapipe::SendResult::kOk);
+    assert(sender->Send(datapipe::Envelope<WalEvent>{.payload = {3, 30}}) ==
+           datapipe::SendResult::kOk);
+    sender->Flush();
+  }
+
+  {
+    auto receiver =
+        datapipe::PipeReceiver<WalEvent, datapipe::TrivialCodec<WalEvent>>::
+            Create(datapipe::ReceiverConfig{.transport = wal_cfg});
+    std::vector<datapipe::Delivery<WalEvent>> batch;
+    assert(receiver->PollBatch(2, std::chrono::milliseconds(100), batch) == 2);
+
+    batch[1].Nack(false);
+    batch[0].Ack();
+  }
+
+  {
+    auto receiver =
+        datapipe::PipeReceiver<WalEvent, datapipe::TrivialCodec<WalEvent>>::
+            Create(datapipe::ReceiverConfig{.transport = wal_cfg});
+    std::vector<datapipe::Delivery<WalEvent>> batch;
+    assert(receiver->PollBatch(4, std::chrono::milliseconds(100), batch) == 1);
+    assert(batch[0].Message().payload.id == 3);
+    batch[0].Ack();
+  }
+
   std::filesystem::remove_all(dir);
 }
 
@@ -223,6 +266,7 @@ int main() {
   TestSegmentRotationAndReplay();
   TestCrashRecoveryAndAtomicCheckpoint();
   TestTornWriteTruncationRecovery();
+  TestOutOfOrderNackAdvancesCheckpoint();
   std::cout << "[PASS] All File/WAL transport tests passed.\n";
   return 0;
 }

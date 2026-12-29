@@ -2,7 +2,6 @@
 
 #include "datapipe/envelope.hpp"
 
-#include <algorithm>
 #include <functional>
 #include <utility>
 namespace datapipe {
@@ -33,13 +32,13 @@ public:
 
   ~Delivery() noexcept { SettleOnDrop(); }
 
-  [[nodiscard]] const Envelope<T> &message() const noexcept { return env_; };
+  [[nodiscard]] const Envelope<T> &Message() const noexcept { return env_; };
 
-  [[nodiscard]] Envelope<T> take_message() && noexcept {
+  [[nodiscard]] Envelope<T> TakeMessage() && noexcept {
     return std::move(env_);
   }
 
-  [[nodiscard]] bool settled() const noexcept { return settled_; }
+  [[nodiscard]] bool IsSettled() const noexcept { return settled_; }
 
   void Ack() {
     if (!settled_) {

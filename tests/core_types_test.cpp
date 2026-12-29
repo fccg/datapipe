@@ -34,7 +34,7 @@ void TestTrivialCodecAndCorruptFrame() {
     datapipe::TrivialCodec<FeatureFrame>::Decode(
         std::span<const std::byte>(buf.data(), buf.size() - 1), out);
   } catch (const datapipe::DataPipeException &ex) {
-    caught = (ex.code() == datapipe::ErrorCode::kCodecError);
+    caught = (ex.Code() == datapipe::ErrorCode::kCodecError);
   }
   assert(caught);
 }
@@ -60,14 +60,14 @@ void TestDeliveryAckIdempotencyAndMove() {
                                           }
                                         });
     datapipe::Delivery<FeatureFrame> d2 = std::move(d1);
-    assert(d1.settled());
-    assert(!d2.settled());
-    assert(d2.message().key == "cam-01");
+    assert(d1.IsSettled());
+    assert(!d2.IsSettled());
+    assert(d2.Message().key == "cam-01");
 
     d2.Ack();
     d2.Ack();
     d2.Nack(true);
-    assert(d2.settled());
+    assert(d2.IsSettled());
   }
   assert(ack_calls == 1);
   assert(nack_calls == 0);
@@ -84,7 +84,7 @@ void TestDeliveryRaiiFallbackAndNoexceptGuard() {
       ++nack_calls;
       last_request = requeue;
     });
-    assert(d.message().payload == 99);
+    assert(d.Message().payload == 99);
   }
 
   assert(nack_calls == 1 && last_request);

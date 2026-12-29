@@ -57,8 +57,8 @@ void TestDirectZeroCopyMode() {
       recevier->PollBatch(10, std::chrono::milliseconds(50), batch);
   assert(n == 5);
   for (int i = 0; i < 5; ++i) {
-    assert(batch[i].message().payload.seq == i + 1);
-    assert(*batch[i].message().payload.tensor == (i + 1) * 100);
+    assert(batch[i].Message().payload.seq == i + 1);
+    assert(*batch[i].Message().payload.tensor == (i + 1) * 100);
     batch[i].Ack();
   }
   assert(sender->Metrics().sent_total == 5);
@@ -91,14 +91,14 @@ void TestBytesCodecModeAndNackRequeue() {
   {
     std::vector<datapipe::Delivery<FeatureEvent>> batch;
     assert(receiver->PollBatch(4, std::chrono::milliseconds(50), batch) == 1);
-    assert(batch[0].message().payload.track_id == 9);
+    assert(batch[0].Message().payload.track_id == 9);
   }
   assert(receiver->Metrics().nacked_total == 1);
 
   {
     std::vector<datapipe::Delivery<FeatureEvent>> batch;
     assert(receiver->PollBatch(4, std::chrono::milliseconds(50), batch) == 1);
-    assert(batch[0].message().payload.track_id == 9);
+    assert(batch[0].Message().payload.track_id == 9);
     batch[0].Ack();
   }
   assert(receiver->Metrics().acked_total == 1);
@@ -154,7 +154,7 @@ void TestStartConsumeAndGracefulClose() {
   std::atomic<int> sum{0};
   std::atomic<int> received{0};
   receiver->StartConsume([&](datapipe::Delivery<int> d) {
-    sum.fetch_add(d.message().payload, std::memory_order_relaxed);
+    sum.fetch_add(d.Message().payload, std::memory_order_relaxed);
     d.Ack();
     received.fetch_add(1, std::memory_order_release);
   });
@@ -178,7 +178,7 @@ void TestStartConsumeAndGracefulClose() {
   try {
     static_cast<void>(sender->Send({.payload = 999}));
   } catch (const datapipe::DataPipeException &ex) {
-    caught_closed = (ex.code() == datapipe::ErrorCode::kClosed);
+    caught_closed = (ex.Code() == datapipe::ErrorCode::kClosed);
   }
   assert(caught_closed);
 }

@@ -67,8 +67,8 @@ void TestRoundRobinFairnessAndQuota() {
     const std::size_t n =
         merge.PollBatch(2, std::chrono::milliseconds(0), batch);
     assert(n == 2);
-    assert(batch[0].message().key == expected_keys[round]);
-    assert(batch[1].message().key == expected_keys[round]);
+    assert(batch[0].Message().key == expected_keys[round]);
+    assert(batch[1].Message().key == expected_keys[round]);
     batch[0].Ack();
     batch[1].Ack();
   }
@@ -78,11 +78,11 @@ void TestRoundRobinFairnessAndQuota() {
     const std::size_t n =
         merge.PollBatch(5, std::chrono::milliseconds(0), batch);
     assert(n == 5);
-    assert(batch[0].message().payload == 103);
-    assert(batch[1].message().payload == 104);
-    assert(batch[2].message().payload == 203);
-    assert(batch[3].message().payload == 204);
-    assert(batch[4].message().payload == 303);
+    assert(batch[0].Message().payload == 103);
+    assert(batch[1].Message().payload == 104);
+    assert(batch[2].Message().payload == 203);
+    assert(batch[3].Message().payload == 204);
+    assert(batch[4].Message().payload == 303);
     for (auto &d : batch)
       d.Ack();
   }
@@ -130,7 +130,7 @@ void TestIdleInputDoesNotBlockOthers() {
     const std::size_t n =
         merge.PollBatch(4, std::chrono::milliseconds(100), batch);
     for (std::size_t i = 0; i < n; ++i) {
-      sum += batch[i].message().payload;
+      sum += batch[i].Message().payload;
       batch[i].Ack();
       ++got;
     }
@@ -169,7 +169,7 @@ void TestMixedAckNackIsolation() {
     std::vector<datapipe::Delivery<int>> batch;
     assert(merge.PollBatch(4, std::chrono::milliseconds(20), batch) == 2);
     for (auto &d : batch) {
-      if (d.message().key == "A") {
+      if (d.Message().key == "A") {
         d.Nack(true);
       } else {
         d.Ack();
@@ -183,8 +183,8 @@ void TestMixedAckNackIsolation() {
   {
     std::vector<datapipe::Delivery<int>> batch;
     assert(merge.PollBatch(4, std::chrono::milliseconds(20), batch) == 1);
-    assert(batch[0].message().key == "A");
-    assert(batch[0].message().payload == 111);
+    assert(batch[0].Message().key == "A");
+    assert(batch[0].Message().payload == 111);
     batch[0].Ack();
   }
 
@@ -233,7 +233,7 @@ void TestConcurrentMpsc() {
     const std::size_t n =
         merge.PollBatch(32, std::chrono::milliseconds(50), batch);
     for (std::size_t i = 0; i < n; ++i) {
-      total_sum += batch[i].message().payload;
+      total_sum += batch[i].Message().payload;
       batch[i].Ack();
       ++total_count;
     }

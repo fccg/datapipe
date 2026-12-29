@@ -1,17 +1,17 @@
 #pragma once
 
-#include "config.hpp"
-#include "envelope.hpp"
-#include "error.hpp"
-#include "spsc_ring_buffer.hpp"
-#include "transport.hpp"
+#include "datapipe/config.hpp"
+#include "datapipe/detail/deadline.hpp"
+#include "datapipe/envelope.hpp"
+#include "datapipe/error.hpp"
+#include "datapipe/spsc_ring_buffer.hpp"
+#include "datapipe/transport.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,7 +39,7 @@ public:
       return SendResult::kDroppedNewest;
     }
 
-    const auto deadline = ComputeDeadline(timeout);
+    const auto deadline = detail::Deadline::FromTimeout(timeout);
     std::unique_lock<std::mutex> lock(mu_);
     while (true) {
       if (closed_.load(std::memory_order_acquire)) {
@@ -50,7 +50,7 @@ public:
         NotifyConsumer();
         return SendResult::kOk;
       }
-      if (cv_not_full_.wait_until(lock, deadline) == std::cv_status::timeout) {
+      if (deadline.WaitTimeout(cv_not_full_, lock)) {
         if (ring_.TryPush(std::move(item))) {
           lock.unlock();
           NotifyConsumer();
@@ -70,7 +70,7 @@ public:
       return count;
     }
 
-    const auto deadline = ComputeDeadline(timeout);
+    const auto deadline = detail::Deadline::FromTimeout(timeout);
     std::unique_lock<std::mutex> lock(mu_);
     while (true) {
       count = DrainAvailable(max_count, out);
@@ -82,7 +82,7 @@ public:
       if (closed_.load(std::memory_order_acquire)) {
         return 0;
       }
-      if (cv_not_empty_.wait_until(lock, deadline) == std::cv_status::timeout) {
+      if (deadline.WaitTimeout(cv_not_empty_, lock)) {
         count = DrainAvailable(max_count, out);
         if (count > 0) {
           lock.unlock();
@@ -115,14 +115,6 @@ public:
   }
 
 private:
-  static std::chrono::steady_clock::time_point
-  ComputeDeadline(std::chrono::milliseconds timeout) {
-    if (timeout == std::chrono::milliseconds::max()) {
-      return std::chrono::steady_clock::now() + std::chrono::hours(24 * 365);
-    }
-    return std::chrono::steady_clock::now() + timeout;
-  }
-
   std::size_t DrainAvailable(std::size_t max_count, std::vector<Item> &out) {
     std::size_t count = 0;
     {

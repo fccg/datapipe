@@ -14,7 +14,6 @@ enum class ErrorCode : std::uint8_t {
   kCorruptedFrame,
   kTimeout,
   kInternalError,
-  kIoError,
 };
 
 class DataPipeException : public std::runtime_error {
@@ -22,7 +21,7 @@ public:
   DataPipeException(ErrorCode code, std::string msg)
       : std::runtime_error(std::move(msg)), code_(code) {}
 
-  [[nodiscard]] ErrorCode code() const noexcept { return code_; };
+  [[nodiscard]] ErrorCode Code() const noexcept { return code_; };
 
 private:
   ErrorCode code_;

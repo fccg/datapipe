@@ -1,6 +1,7 @@
 #pragma once
 
 #include "datapipe/delivery.hpp"
+#include "datapipe/detail/deadline.hpp"
 #include "datapipe/error.hpp"
 #include "datapipe/pipe_receiver.hpp"
 #include <algorithm>
@@ -63,22 +64,11 @@ public:
       return fast;
     }
 
-    const bool infinite = (timeout == std::chrono::milliseconds::max());
-    const auto deadline = infinite
-                              ? std::chrono::steady_clock::time_point::max()
-                              : std::chrono::steady_clock::now() + timeout;
-
+    const auto deadline = detail::Deadline::FromTimeout(timeout);
     while (!closed_.load(std::memory_order_acquire)) {
       std::chrono::milliseconds slice = options_.wait_slice;
-      if (!infinite) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          break;
-        }
-
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                                  now);
+      if (!deadline.IsInfinite()) {
+        const auto remaining = deadline.Remaining();
         if (remaining.count() <= 0) {
           break;
         }

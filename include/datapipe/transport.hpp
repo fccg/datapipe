@@ -1,7 +1,7 @@
 #pragma once
 
-#include "envelope.hpp"
-#include "error.hpp"
+#include "datapipe/envelope.hpp"
+#include "datapipe/error.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
