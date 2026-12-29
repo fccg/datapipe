@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -28,7 +29,22 @@ struct FileWalConfig {
   bool fsync_on_flush = false;
 };
 
-using TransportConfig = std::variant<InMemConfig, FileWalConfig>;
+enum class SocketProtocol : std::uint8_t {
+  kTcp,
+  kUdp,
+  kUds,
+};
+
+struct NativeSocketConfig {
+  SocketProtocol protocol = SocketProtocol::kTcp;
+  std::string endpoint;
+  bool require_app_ack = false;
+  std::size_t recv_buffer_bytes = 64 * 1024;
+  std::chrono::milliseconds connect_timeout{3000};
+};
+
+using TransportConfig =
+    std::variant<InMemConfig, FileWalConfig, NativeSocketConfig>;
 
 struct SenderConfig {
   CommonPipeConfig common;
