@@ -5,8 +5,6 @@
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
 #include "datapipe/frame_codec.hpp"
-#include "datapipe/pipe_receiver.hpp"
-#include "datapipe/pipe_sender.hpp"
 #include "datapipe/transport.hpp"
 #include <algorithm>
 #include <array>
@@ -18,19 +16,23 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <excpt.h>
 #include <filesystem>
+#include <iostream>
 #include <iterator>
+#include <minwindef.h>
 #include <mutex>
+#include <securitybaseapi.h>
 #include <span>
 #include <string>
 #include <string_view>
-#include <sys/poll.h>
 #include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <winsvc.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -53,7 +55,8 @@ namespace datapipe {
 
 namespace socket_detail {
 #ifdef _WIN32
-using SocketHandle = SOCKET inline constexpr SocketHandle kInvalidSocket =
+using SocketHandle = SOCKET;
+inline constexpr SocketHandle kInvalidSocket =
     INVALID_SOCKET;
 #else
 using SocketHandle = int;
@@ -77,7 +80,7 @@ inline void EnsureNetworkInitialized() {
   struct WsaGuard {
     WsaGuard() {
       WSADATA wsa{};
-      if (WSAStartup(MAKEWORD(2, 2), &was) != 0) {
+      if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         throw DataPipeException(ErrorCode::kTransportIoError,
                                 "WSAStartup failed");
       }
@@ -112,7 +115,7 @@ public:
       : fd_(std::exchange(other.fd_, kInvalidSocket)) {}
 
   UniqueSocket &operator=(UniqueSocket &&other) noexcept {
-    if (this != other) {
+    if (this != &other) {
       Reset();
       fd_ = std::exchange(other.fd_, kInvalidSocket);
     }
@@ -349,6 +352,7 @@ public:
     if (cfg_.endpoint.empty()) {
       throw DataPipeException(ErrorCode::kInvalidConfig,
                               "NativeSocketConfig::endpoint must not be empty");
+                              }
       socket_detail::EnsureNetworkInitialized();
       if (cfg_.protocol == SocketProtocol::kUdp) {
         OpenUdp();
@@ -357,7 +361,6 @@ public:
       } else {
         OpenUds();
       }
-    }
   }
 
   SendResult Send(RawEnvelope env, std::chrono::milliseconds timeout) override {
@@ -511,6 +514,75 @@ private:
 
 class NativeSocketTransportReceiver final : public ITransportReceiver {
 public:
+  explicit NativeSocketTransportReceiver(NativeSocketConfig cfg):cfg_(std::move(cfg)){}
+
+  ~NativeSocketTransportReceiver() noexcept override {Close();}
+
+  void Open() override{
+    if(cfg_.endpoint.empty()){
+      throw DataPipeException(ErrorCode::kInvalidConfig,"NativeSocketConfig::endpoint must not be empty");
+    }
+
+    socket_detail::EnsureNetworkInitialized();
+
+    if(cfg_.protocol == SocketProtocol::kUdp){
+      OpenUdp();
+    }else if(cfg_.protocol == SocketProtocol::kTcp){
+      OpenTcp();
+    }else {
+      OpenUds();
+    }
+  }
+
+  std::size_t PollBatch(std::size_t max_count,std::chrono::milliseconds timeout,std::vector<RawEnvelope> & out) override{
+    if(closed_.load(std::memory_order_acquire) || max_count == 0){
+      return 0;
+    }
+
+    const auto deadline = detail::Deadline::FromTimeout(timeout);
+    if(cfg_.protocol == SocketProtocol::kUdp){
+      return PollUdp(max_count, timeout, deadline, out);
+    }
+    return PollStream(max_count, timeout, deadline, out);
+  }
+
+  void Ack(std::uint64_t ack_token) override{
+    std::lock_guard<std::mutex> lock(mu_);
+    inflight_.erase(ack_token);
+    if(cfg_.require_app_ack && cfg_.protocol != SocketProtocol::kUdp && cliend_sock_.Valid()){
+      const ByteBuffer ack_frame = socket_detail::EncodeAckFrame(ack_token);
+      static_cast<void>(socket_detail::SendAll(cliend_sock_.Get(), ack_frame));
+    }
+  }
+
+  void Nack(std::uint64_t ack_token,bool requeue) override{
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = inflight_.find(ack_token);
+    if(it == inflight_.end()){
+      return;
+    }
+    if(requeue){
+      requeue_buf_.push_front(std::move(it->second));
+    }
+    inflight_.erase(it);
+  }
+
+  void Close() noexcept override{
+    if(closed_.exchange(true,std::memory_order_acq_rel)){
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    cliend_sock_.Reset();
+    listen_sock_.Reset();
+    #ifndef _WIN32
+    if(cfg_.protocal == SocketProtocol::kUds && !uds_path_.empty()){
+      std::error_code ec;
+      std::filesystem::remove(uds_path_,ec);
+    }
+    #endif
+  }
+  
+
 private:
   void OpenUdp() {
     const sockaddr_in local = socket_detail::MakeIpv4Addr(cfg_.endpoint);
@@ -597,6 +669,173 @@ private:
   std::size_t DecodeBufferedFramesLocked(std::size_t max_count,
                                          std::vector<RawEnvelope> &out) {
     std::size_t count = 0;
+    while (count < max_count && recv_offset_ < recv_buf_.size()) {
+      const std::span<const std::byte> avail(recv_buf_.data()+recv_offset_,recv_buf_.size()-recv_offset_);
+      RawEnvelope env;
+      std::size_t consumed = 0;
+      const auto status = DecodeFrame(avail, env, consumed);
+      if(status == FrameDecodeStatus::kIncomplete){
+        break;
+      }
+      if(status == FrameDecodeStatus::kCorrupt){
+        cliend_sock_.Reset();
+        recv_buf_.clear();
+        recv_offset_ = 0;
+        throw DataPipeException(ErrorCode::kCorruptedFrame,"Corrupted frame received on stream socket");
+      }
+
+      recv_offset_ += consumed;
+      const std::uint64_t token = next_token_++;
+      env.ack_token = token;
+      inflight_[token] = env;
+      out.push_back(std::move(env));
+      ++count;
+    }
+
+    if(recv_offset_ == recv_buf_.size()){
+      recv_buf_.clear();
+      recv_offset_ = 0;
+    }else if (recv_offset_ >= socket_detail::kCompactMinOffset) {
+      const std::size_t rem = recv_buf_.size() - recv_offset_;
+      std::memmove(recv_buf_.data(),recv_buf_.data()+recv_offset_,rem);
+      recv_buf_.resize(rem);
+      recv_offset_ = 0;    
+    }
+    return count;
+  }
+  
+  std::chrono::milliseconds ComputeWaitSlice(std::chrono::milliseconds timeout,const detail::Deadline& deadline) const noexcept{
+    if(timeout.count() <= 0){
+      return std::chrono::milliseconds(0);
+    }
+    if(deadline.IsInfinite()){
+      return socket_detail::kPollSlice;
+    }
+    return std::min(socket_detail::kPollSlice,deadline.Remaining());
+  }
+
+  std::size_t PollUdp(std::size_t max_count,std::chrono::milliseconds timeout,const detail::Deadline& deadline,std::vector<RawEnvelope>& out){
+    ByteBuffer dgram(socket_detail::kMaxUdpDatagramBytes);
+    std::size_t total = 0;
+
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      total += DrainRequeueLocked(max_count, out);
+      if(total >= max_count){
+        return total;
+      }
+    }
+
+    while (total < max_count && !closed_.load(std::memory_order_acquire)) {
+      const auto wait_ms = (total > 0) ? std::chrono::milliseconds(0):ComputeWaitSlice(timeout, deadline);
+      const int rc = socket_detail::WaitReadable(listen_sock_.Get(), wait_ms);
+      if(rc < 0){
+        break;
+      }
+      if(rc == 0){
+        if(total > 0 || timeout.count() <= 0 || deadline.IsExpired()){
+          break;
+        }
+        continue;
+      }
+
+      const std::ptrdiff_t n = socket_detail::RecvOnce(listen_sock_.Get(), dgram.data(), dgram.size());
+      if(n <= 0){
+        break;
+      }
+
+      RawEnvelope env;
+      std::size_t consumed = 0;
+      const auto status = DecodeFrame(std::span<const std::byte>(dgram.data(),static_cast<std::size_t>(n)), env, consumed);
+      if(status != FrameDecodeStatus::kOk){
+        continue;
+      }
+
+      std::lock_guard<std::mutex> lock(mu_);
+      const std::uint64_t token = next_token_++;
+      env.ack_token = token;
+      inflight_[token] = env;
+      out.push_back(std::move(env));
+      ++total;
+    }
+    return total;
+  }
+
+  std::size_t PollStream(std::size_t max_count,std::chrono::milliseconds timeout,const detail::Deadline& deadline,std::vector<RawEnvelope>& out){
+    ByteBuffer chunk(socket_detail::kReadChunkBytes);
+    std::size_t total = 0;
+
+    while (total < max_count && !closed_.load(std::memory_order_acquire)) {
+      socket_detail::SocketHandle client_fd = socket_detail::kInvalidSocket;
+      socket_detail::SocketHandle listen_fd = socket_detail::kInvalidSocket;
+
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        total += DrainRequeueLocked(max_count-total, out);
+        if(total < max_count){
+          total += DecodeBufferedFramesLocked(max_count-total, out);
+        }
+        if(total >= max_count){
+          return total;
+        }
+        client_fd = cliend_sock_.Get();
+        listen_fd = listen_sock_.Get();
+      }
+
+      const auto wait_ms = (total >0 )?std::chrono::milliseconds(0):ComputeWaitSlice(timeout, deadline);
+
+      if(client_fd == socket_detail::kInvalidSocket){
+        if(listen_fd == socket_detail::kInvalidSocket){
+          break;
+        }
+         const int rc = socket_detail::WaitReadable(listen_fd, wait_ms);
+      if(rc < 0){
+        break;
+      }
+      if(rc == 0){
+        if(total >0 ||timeout.count() <= 0|| deadline.IsExpired()){
+          break;
+        }
+        continue;
+      }
+
+      socket_detail::UniqueSocket accepted(::accept(listen_fd, nullptr, nullptr));
+      if(accepted.Valid()){
+        socket_detail::ConfigureStreamSocket(accepted.Get(), cfg_.protocol);
+        std::lock_guard<std::mutex> lock(mu_);
+        cliend_sock_ = std::move(accepted);
+      }
+      continue;
+      }
+
+      const int rc = socket_detail::WaitReadable(client_fd, wait_ms);
+      if(rc <0 ){
+        break;
+      } 
+      if(rc == 0){
+        if(total >0 || timeout.count() <= 0 || deadline.IsExpired()){
+          break;
+        }
+        continue;
+      }
+
+      const std::ptrdiff_t n = socket_detail::RecvOnce(client_fd, chunk.data(), chunk.size());
+
+      if(n <= 0){
+        std::lock_guard<std::mutex> lock(mu_);
+        cliend_sock_.Reset();
+        recv_buf_.clear();
+        recv_offset_ = 0;
+        if(total >0 ||timeout.count() <= 0|| deadline.IsExpired()){
+          break;
+        }
+        continue;
+      }
+
+      std::lock_guard<std::mutex> lock(mu_);
+      recv_buf_.insert(recv_buf_.end(), chunk.begin(),chunk.begin()+static_cast<std::ptrdiff_t>(n));
+    }
+    return total;
   }
 
   NativeSocketConfig cfg_;

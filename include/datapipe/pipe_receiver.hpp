@@ -9,6 +9,8 @@
 #include "datapipe/inmem_transport.hpp"
 #include "datapipe/metrics.hpp"
 #include "datapipe/transport.hpp"
+#include "datapipe/socket_transport.hpp"
+#include "socket_transport.hpp"
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -163,6 +165,10 @@ private:
                      transport_ =
                          std::make_unique<FileWalTransportReceiver>(wal);
                      transport_->Open();
+                   },
+                   [this](const NativeSocketConfig& sock){
+                    transport_ = std::make_unique<NativeSocketTransportReceiver>(sock);
+                    transport_->Open();
                    },
                },
                cfg_.transport);

@@ -47,12 +47,12 @@ using TransportConfig =
     std::variant<InMemConfig, FileWalConfig, NativeSocketConfig>;
 
 struct SenderConfig {
-  CommonPipeConfig common;
+  CommonPipeConfig common{};
   TransportConfig transport;
 };
 
 struct ReceiverConfig {
-  CommonPipeConfig common;
+  CommonPipeConfig common{};
   TransportConfig transport;
 };
 
