@@ -1,4 +1,5 @@
 build/
+/.deps/librdkafka/
 .cache/
 .DS_Store
 *.o
