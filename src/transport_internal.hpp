@@ -25,4 +25,10 @@ CreateNativeSocketSender(const NativeSocketConfig &cfg);
 [[nodiscard]] std::unique_ptr<ITransportReceiver>
 CreateNativeSocketReceiver(const NativeSocketConfig &cfg);
 
+[[nodiscard]] std::unique_ptr<ITransportSender>
+CreateKafkaSender(const KafkaConfig &cfg);
+
+[[nodiscard]] std::unique_ptr<ITransportReceiver>
+CreateKafkaReceiver(const KafkaConfig &cfg);
+
 } // namespace datapipe::detail

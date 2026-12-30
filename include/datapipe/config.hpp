@@ -43,8 +43,19 @@ struct NativeSocketConfig {
   std::chrono::milliseconds connect_timeout{3000};
 };
 
+struct KafkaConfig {
+  std::string brokers = "127.0.0.1:9092";
+  std::string topic;
+  std::string group_id;
+  bool enable_idempotence = true;
+  std::chrono::milliseconds produce_timeout{5000};
+  bool enable_file_dlq = false;
+  std::string dlq_dir;
+  std::size_t dlq_max_segment_bytes = 64 * 1024 * 1024;
+};
+
 using TransportConfig =
-    std::variant<InMemConfig, FileWalConfig, NativeSocketConfig>;
+    std::variant<InMemConfig, FileWalConfig, NativeSocketConfig, KafkaConfig>;
 
 struct SenderConfig {
   CommonPipeConfig common{};

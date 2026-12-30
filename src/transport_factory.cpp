@@ -18,6 +18,9 @@ CreateTransportSender(const SenderConfig &cfg) {
                         [](const NativeSocketConfig &sock) {
                           return detail::CreateNativeSocketSender(sock);
                         },
+                        [](const KafkaConfig &kafka) {
+                          return detail::CreateKafkaSender(kafka);
+                        },
                     },
                     cfg.transport);
 }
@@ -34,6 +37,9 @@ CreateTransportReceiver(const ReceiverConfig &cfg) {
                         },
                         [](const NativeSocketConfig &sock) {
                           return detail::CreateNativeSocketReceiver(sock);
+                        },
+                        [](const KafkaConfig &kafka) {
+                          return detail::CreateKafkaReceiver(kafka);
                         },
                     },
                     cfg.transport);
