@@ -1,11 +1,10 @@
-#pragma once
-
 #include "datapipe/config.hpp"
 #include "datapipe/detail/deadline.hpp"
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
 #include "datapipe/frame_codec.hpp"
 #include "datapipe/transport.hpp"
+#include "transport_internal.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -34,7 +33,7 @@
 #endif
 
 namespace datapipe {
-
+namespace {
 namespace wal_detail {
 
 inline constexpr std::string_view kSegmentPrefix = "seg-";
@@ -518,5 +517,20 @@ private:
   std::deque<RawEnvelope> requeue_buf_;
   std::atomic_bool closed_{false};
 };
+
+} // namespace
+
+namespace detail {
+std::unique_ptr<ITransportSender>
+CreateFileWalSender(const FileWalConfig &cfg) {
+  return std::make_unique<FileWalTransportSender>(cfg);
+}
+
+std::unique_ptr<ITransportReceiver>
+CreateFileWalReceiver(const FileWalConfig &cfg) {
+  return std::make_unique<FileWalTransportReceiver>(cfg);
+}
+
+} // namespace detail
 
 } // namespace datapipe

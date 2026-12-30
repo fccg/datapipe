@@ -1,11 +1,10 @@
-#pragma once
-
 #include "datapipe/config.hpp"
 #include "datapipe/detail/deadline.hpp"
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
 #include "datapipe/frame_codec.hpp"
 #include "datapipe/transport.hpp"
+#include "transport_internal.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -43,6 +42,8 @@
 #endif
 
 namespace datapipe {
+
+namespace {
 
 namespace socket_detail {
 #ifdef _WIN32
@@ -544,9 +545,9 @@ public:
     std::lock_guard<std::mutex> lock(mu_);
     inflight_.erase(ack_token);
     if (cfg_.require_app_ack && cfg_.protocol != SocketProtocol::kUdp &&
-        cliend_sock_.Valid()) {
+        client_sock_.Valid()) {
       const ByteBuffer ack_frame = socket_detail::EncodeAckFrame(ack_token);
-      static_cast<void>(socket_detail::SendAll(cliend_sock_.Get(), ack_frame));
+      static_cast<void>(socket_detail::SendAll(client_sock_.Get(), ack_frame));
     }
   }
 
@@ -567,7 +568,7 @@ public:
       return;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    cliend_sock_.Reset();
+    client_sock_.Reset();
     listen_sock_.Reset();
 #ifndef _WIN32
     if (cfg_.protocol == SocketProtocol::kUds && !uds_path_.empty()) {
@@ -673,7 +674,7 @@ private:
         break;
       }
       if (status == FrameDecodeStatus::kCorrupt) {
-        cliend_sock_.Reset();
+        client_sock_.Reset();
         recv_buf_.clear();
         recv_offset_ = 0;
         throw DataPipeException(ErrorCode::kCorruptedFrame,
@@ -785,7 +786,7 @@ private:
         if (total >= max_count) {
           return total;
         }
-        client_fd = cliend_sock_.Get();
+        client_fd = client_sock_.Get();
         listen_fd = listen_sock_.Get();
       }
 
@@ -812,7 +813,7 @@ private:
         if (accepted.Valid()) {
           socket_detail::ConfigureStreamSocket(accepted.Get(), cfg_.protocol);
           std::lock_guard<std::mutex> lock(mu_);
-          cliend_sock_ = std::move(accepted);
+          client_sock_ = std::move(accepted);
         }
         continue;
       }
@@ -833,7 +834,7 @@ private:
 
       if (n <= 0) {
         std::lock_guard<std::mutex> lock(mu_);
-        cliend_sock_.Reset();
+        client_sock_.Reset();
         recv_buf_.clear();
         recv_offset_ = 0;
         if (total > 0 || timeout.count() <= 0 || deadline.IsExpired()) {
@@ -853,7 +854,7 @@ private:
   std::string uds_path_;
   std::mutex mu_;
   socket_detail::UniqueSocket listen_sock_;
-  socket_detail::UniqueSocket cliend_sock_;
+  socket_detail::UniqueSocket client_sock_;
   ByteBuffer recv_buf_;
   std::size_t recv_offset_ = 0;
   std::uint64_t next_token_ = 1;
@@ -861,5 +862,19 @@ private:
   std::deque<RawEnvelope> requeue_buf_;
   std::atomic_bool closed_{false};
 };
+} // namespace
+
+namespace detail {
+
+std::unique_ptr<ITransportSender>
+CreateNativeSocketSender(const NativeSocketConfig &cfg) {
+  return std::make_unique<NativeSocketTransportSender>(cfg);
+}
+
+std::unique_ptr<ITransportReceiver>
+CreateNativeSocketReceiver(const NativeSocketConfig &cfg) {
+  return std::make_unique<NativeSocketTransportReceiver>(cfg);
+}
+} // namespace detail
 
 } // namespace datapipe

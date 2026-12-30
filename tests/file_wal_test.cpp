@@ -2,7 +2,6 @@
 #include "datapipe/delivery.hpp"
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
-#include "datapipe/file_wal_transport.hpp"
 #include "datapipe/frame_codec.hpp"
 #include "datapipe/pipe_receiver.hpp"
 #include "datapipe/pipe_sender.hpp"
@@ -25,6 +24,16 @@ struct WalEvent {
   std::uint64_t id = 0;
   double score = 0.0;
 };
+
+std::size_t CountWalSegments(const std::filesystem::path &dir) {
+  std::size_t count = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".wal") {
+      ++count;
+    }
+  }
+  return count;
+}
 
 std::filesystem::path MakeCleanTempDir(const std::string &name) {
   const auto dir =
@@ -109,8 +118,7 @@ void TestSegmentRotationAndReplay() {
     sender->Flush();
   }
 
-  const auto segs = datapipe::wal_detail::ListSegments(dir);
-  assert(segs.size() >= 2);
+  assert(CountWalSegments(dir) >= 2);
 
   auto receiver =
       datapipe::PipeReceiver<WalEvent, Codec>::Create(MakeWalReceiverCfg(dir));
@@ -189,7 +197,7 @@ void TestTornWriteTruncationRecovery() {
   }
 
   {
-    const auto seg1 = datapipe::wal_detail::SegmentPath(dir, 1);
+    const auto seg1 = dir / "seg-000001.wal";
     std::FILE *fp = std::fopen(seg1.string().c_str(), "ab");
     assert(fp != nullptr);
     const char garbage[10] = {'D', 'P', 'F', '1', 0x20, 0, 0, 0, 0x11, 0x22};

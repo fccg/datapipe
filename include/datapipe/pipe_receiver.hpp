@@ -2,15 +2,12 @@
 
 #include "datapipe/config.hpp"
 #include "datapipe/delivery.hpp"
-#include "datapipe/detail/overloaded.hpp"
 #include "datapipe/envelope.hpp"
 #include "datapipe/error.hpp"
-#include "datapipe/file_wal_transport.hpp"
 #include "datapipe/inmem_transport.hpp"
 #include "datapipe/metrics.hpp"
 #include "datapipe/transport.hpp"
-#include "datapipe/socket_transport.hpp"
-#include "socket_transport.hpp"
+#include "datapipe/transport_factory.hpp"
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -148,30 +145,14 @@ private:
   explicit PipeReceiver(ReceiverConfig cfg) : cfg_(std::move(cfg)) {}
 
   void Open() {
-    std::visit(detail::Overloaded{
-                   [this](const InMemConfig &inmem) {
-                     if (inmem.bypass_codec) {
-                       direct_channel_ =
-                           InMemChannelRegistry<Envelope<T>>::GetOrCreate(
-                               inmem.channel_id, cfg_.common.queue_capacity);
-                     } else {
-                       transport_ =
-                           std::make_unique<InMemBytesTransportReceiver>(
-                               inmem.channel_id, cfg_.common.queue_capacity);
-                       transport_->Open();
-                     }
-                   },
-                   [this](const FileWalConfig &wal) {
-                     transport_ =
-                         std::make_unique<FileWalTransportReceiver>(wal);
-                     transport_->Open();
-                   },
-                   [this](const NativeSocketConfig& sock){
-                    transport_ = std::make_unique<NativeSocketTransportReceiver>(sock);
-                    transport_->Open();
-                   },
-               },
-               cfg_.transport);
+    if (const auto *inmem = std::get_if<InMemConfig>(&cfg_.transport);
+        inmem && inmem->bypass_codec) {
+      direct_channel_ = InMemChannelRegistry<Envelope<T>>::GetOrCreate(
+          inmem->channel_id, cfg_.common.queue_capacity);
+      return;
+    }
+    transport_ = CreateTransportReceiver(cfg_);
+    transport_->Open();
   }
 
   ReceiverConfig cfg_;
